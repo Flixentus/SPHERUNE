@@ -77,6 +77,9 @@ def test_summary_spread_and_correlation():
     s = train.summarize(history)
     assert s["corr_q"] == pytest.approx(1.0) and s["spread_q"] > 0.5
     assert s["corr_d"] == 0.0 and s["spread_d"] == 0.0
+    # kappa_hat differs between texts on both sides, by the same amount.
+    assert s["target_spread_q"] == pytest.approx(s["spread_q"])
+    assert s["target_spread_d"] == pytest.approx(s["spread_q"])
 
 
 def test_summary_ignores_drift_between_batches():
@@ -92,6 +95,8 @@ def test_summary_ignores_drift_between_batches():
     }
     s = train.summarize(history)
     assert s["spread_q"] == pytest.approx(0.0, abs=1e-5)
+    # kappa_hat doubles between batches; only its spread within a batch counts.
+    assert s["target_spread_q"] == pytest.approx(torch.tensor([1.0, 2.0, 4.0]).log().std(correction=0).item())
     assert s["kappa_q"] == pytest.approx(1900.0)
 
 

@@ -20,6 +20,7 @@ from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
 
 from spherune.data import N_DEV, N_TRAIN, TrainDataset, collate, eval_example, load_nq
 from spherune.losses import ranking_loss
@@ -77,6 +78,9 @@ def summarize(history):
       spread: std of log kappa, about std / mean. Near 0 means every text gets the same kappa.
       corr:   correlation between log kappa and log kappa_hat over the texts.
               Near 0 means kappa does not follow how stable each text is.
+      target_spread: the same as spread, for kappa_hat. It is the most spread
+              kappa can get from the regularizer. If it is small too, the
+              augmentation makes all texts look about equally stable.
     Both compare texts within a batch only, because kappa also drifts for all
     texts together as training goes on.
     """
@@ -90,7 +94,9 @@ def summarize(history):
         log_kappa = centered_log(history[f"kappa_{side}"])
         out[f"spread_{side}"] = log_kappa.std(correction=0).item()
         if f"khat_{side}" in data:
-            pair = torch.stack([log_kappa, centered_log(history[f"khat_{side}"])])
+            log_khat = centered_log(history[f"khat_{side}"])
+            out[f"target_spread_{side}"] = log_khat.std(correction=0).item()
+            pair = torch.stack([log_kappa, log_khat])
             out[f"corr_{side}"] = torch.corrcoef(pair)[0, 1].nan_to_num(0.0).item()
     return out
 
@@ -102,16 +108,17 @@ def describe(s):
     for x in "qd":
         line += f" | kappa_{x} {s[f'kappa_{x}']:.0f} spread {s[f'spread_{x}']:.1%}"
         if f"khat_{x}" in s:
-            line += f" target {s[f'khat_{x}']:.0f} R {s[f'r_{x}']:.3f} corr {s[f'corr_{x}']:+.2f}"
+            line += f" target {s[f'khat_{x}']:.0f} spread {s[f'target_spread_{x}']:.1%}"
+            line += f" R {s[f'r_{x}']:.3f} corr {s[f'corr_{x}']:+.2f}"
     return line
 
 
 @torch.no_grad()
-def evaluate(model, questions, chunk=64):
+def evaluate(model, questions, chunk=64, desc="evaluating"):
     """MRR@10 and nDCG@10, ranking all passages of each question."""
     model.eval()
     mrrs, ndcgs = [], []
-    for q in questions:
+    for q in tqdm(questions, desc=desc, unit="question", leave=False):
         ex = eval_example(q)
         mu_q, k_q = model.encode_queries([ex["query"]])
         mus, ks = [], []
@@ -192,7 +199,7 @@ def main(argv=None):
         weight_decay=0.0,
     )
 
-    mrr, ndcg = evaluate(model, eval_questions)
+    mrr, ndcg = evaluate(model, eval_questions, desc=f"untrained {eval_name}")
     start = ndcg
     print(f"untrained | {eval_name} MRR@10 {mrr:.3f} nDCG@10 {ndcg:.3f}")
     record({"args": vars(args), "epoch": 0, "mrr": mrr, "ndcg": ndcg})
@@ -201,7 +208,8 @@ def main(argv=None):
     for epoch in range(1, args.epochs + 1):
         model.train()
         history = defaultdict(list)
-        for step, batch in enumerate(loader, 1):
+        bar = tqdm(loader, desc=f"epoch {epoch}/{args.epochs}", unit="step")
+        for step, batch in enumerate(bar, 1):
             loss, values = total_loss(
                 model, batch, args.alpha, args.beta, args.gamma, args.m, args.tau
             )
@@ -211,14 +219,15 @@ def main(argv=None):
             optimizer.step()
             for name, v in values.items():
                 history[name].append(v)
+            bar.set_postfix(loss=f"{values['loss'].item():.4f}", refresh=False)
             if step % args.log_every == 0:
                 recent = {name: v[-args.log_every:] for name, v in history.items()}
-                print(f"  step {step}/{len(loader)} | {describe(summarize(recent))}", flush=True)
+                bar.write(f"  step {step}/{len(loader)} | {describe(summarize(recent))}")
 
         summary = summarize(history)
         print(f"epoch {epoch} | {describe(summary)}", flush=True)
         if epoch % args.eval_every == 0 or epoch == args.epochs:
-            mrr, ndcg = evaluate(model, eval_questions)
+            mrr, ndcg = evaluate(model, eval_questions, desc=f"epoch {epoch} {eval_name}")
             print(f"epoch {epoch} | {eval_name} MRR@10 {mrr:.3f} nDCG@10 {ndcg:.3f}", flush=True)
             record({"epoch": epoch, "mrr": mrr, "ndcg": ndcg, **summary})
             if ndcg > best[0]:
