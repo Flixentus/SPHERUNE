@@ -43,12 +43,12 @@ def test_ranks_and_spearman():
 def rows(n, useful, seed=1):
     """U knows the failures only if useful; the baselines never do."""
     g = torch.Generator().manual_seed(seed)
-    noise = torch.randn(n, 3, generator=g).tolist()
+    noise = torch.randn(n, 4, generator=g).tolist()
     return [
         {"failed": i % 3 == 0, "ndcg": 0.2 if i % 3 == 0 else 1.0, "uncertainty": {
-            "top score": a, "gap 1st-2nd": b, "U top passage": c + (3.0 if useful and i % 3 == 0 else 0.0),
+            "top score": a, "gap 1st-2nd": b, "mean score top 10": d, "U top passage": c + (3.0 if useful and i % 3 == 0 else 0.0),
         }}
-        for i, (a, b, c) in enumerate(noise)
+        for i, (a, b, c, d) in enumerate(noise)
     ]
 
 
@@ -88,6 +88,37 @@ def test_row_matches_training_evaluation_and_vanilla(encoder_dir):  # noqa: F811
     assert set(data[0]["uncertainty"]) == set(evaluate.BASELINES)
 
 
+def hand_rows(cosines, kappas_q, kappas_d):
+    return [{"kappa_q": k_q, "top": {"cos": c, "kappa_d": k_d}, "uncertainty": {}}
+            for c, k_q, k_d in zip(cosines, kappas_q, kappas_d)]
+
+
+def test_fixed_kappa_ignores_kappa_and_follows_cosine():
+    data = hand_rows([[0.8, 0.5], [0.8, 0.5], [0.6, 0.5]], [100.0, 900.0, 300.0],
+                     [[50.0, 800.0], [700.0, 60.0], [200.0, 210.0]])
+    evaluate.add_fixed_kappa(data, d=32)
+    for name in evaluate.FIXED_KAPPA.values():
+        u = [r["uncertainty"][name] for r in data]
+        assert u[0] == pytest.approx(u[1])  # same cosines, very different kappas
+        assert u[2] > u[0]                  # less similar, so less sure
+
+
+def test_fixed_kappa_equals_u_when_kappa_is_constant(encoder_dir):  # noqa: F811
+    model = VMFRetriever(encoder_dir).eval()  # untrained: one kappa for every text
+    data = [evaluate.question_row(model, q) for q in questions(6)]
+    evaluate.add_fixed_kappa(data, d=32)
+    for r in data:
+        for name, fixed in evaluate.FIXED_KAPPA.items():
+            assert r["uncertainty"][name] == pytest.approx(r["uncertainty"][fixed], rel=1e-4)
+
+
+def test_mean_score_is_a_baseline(encoder_dir):  # noqa: F811
+    model = VMFRetriever(encoder_dir).eval()
+    r = evaluate.question_row(model, questions(1)[0], vanilla=True)
+    top = evaluate.question_row(model, questions(1)[0])["top"]
+    assert r["uncertainty"]["mean score top 10"] == pytest.approx(-sum(top["cos"]) / len(top["cos"]))
+
+
 def test_command_reads_a_training_run(monkeypatch, encoder_dir, tmp_path, capsys):  # noqa: F811
     for module in (train, evaluate):
         monkeypatch.setattr(module, "load_nq", lambda *a: (questions(8), questions(6), ["test"]))
@@ -97,7 +128,7 @@ def test_command_reads_a_training_run(monkeypatch, encoder_dir, tmp_path, capsys
 
     evaluate.main([str(tmp_path / "run" / "best.pt"), "--n-val", "6"])
     text = capsys.readouterr().out
-    assert "vanilla BGE" in text and "U top passage" in text
+    assert "vanilla BGE" in text and "learned kappa adds to U top passage" in text
     result = json.loads((tmp_path / "run" / "evaluation.json").read_text(encoding="utf-8"))
     assert result["n_val"] == 6
     assert evaluate.mean(result["questions"]["trained"], "ndcg") == pytest.approx(saved["ndcg"])

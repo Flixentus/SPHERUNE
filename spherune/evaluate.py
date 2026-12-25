@@ -5,7 +5,9 @@ Does the uncertainty show when the retriever is wrong?
 
 Ranks the passages of each validation question, gives the question one
 uncertainty number, and checks whether questions with a wrong top passage get
-higher uncertainty. The passage scores alone are the baselines to beat.
+higher uncertainty. The passage scores alone are the baselines to beat. U is
+also computed with the same kappa for every text: if the real U is no better
+than that, the learned kappa adds nothing to it.
 Vanilla BGE (cosine similarity, no training) is included for comparison.
 
 Uses validation questions only; the test questions stay untouched. Writes
@@ -25,7 +27,12 @@ from spherune.model import VMFRetriever
 from spherune.score import vmf_score
 from spherune.uncertainty import alignment, score_variance
 
-BASELINES = ("top score", "gap 1st-2nd")
+BASELINES = ("top score", "gap 1st-2nd", "mean score top 10")
+# Each U and the same U computed with a constant kappa.
+FIXED_KAPPA = {
+    "U top passage": "U top, fixed kappa",
+    "U mean top 10": "U mean, fixed kappa",
+}
 
 
 # ============================================================
@@ -55,6 +62,7 @@ def question_row(model, question, vanilla=False, chunk=64):
     uncertainty = {
         "top score": -S[0, top[0]].item(),
         "gap 1st-2nd": -(S[0, top[0]] - S[0, top[1]]).item(),
+        "mean score top 10": -S[0, top].mean().item(),
     }
     row = {
         "query": ex["query"],
@@ -70,8 +78,36 @@ def question_row(model, question, vanilla=False, chunk=64):
         uncertainty["U mean top 10"] = U.mean().item()
         uncertainty["kappa_q"] = -k_q.item()
         uncertainty["kappa_a top passage"] = -alignment(*args)[1][0, 0].item()
-        row["kappa_d_top"] = k_d[0, top[0]].item()
+        row["kappa_q"] = k_q.item()
+        row["top"] = {  # the top 10 passages, best first
+            "cos": torch.einsum("bd,bnd->bn", mu_q.double(), mu_d[:, top].double())[0].tolist(),
+            "kappa_d": k_d[0, top].tolist(),
+        }
     return row
+
+
+def add_fixed_kappa(rows, d):
+    """
+    Add U with one kappa for all queries and one for all passages (the
+    geometric means over rows), for the same top passages. It can only depend
+    on the cosines, so it shows what U says without the learned kappa.
+
+    d: embedding dimension
+    """
+    def typical(values):
+        return torch.tensor(values, dtype=torch.float64).log().mean().exp()
+
+    k_q = typical([r["kappa_q"] for r in rows])
+    k_d = typical([k for r in rows for k in r["top"]["kappa_d"]])
+    for r in rows:
+        cos = torch.tensor(r["top"]["cos"], dtype=torch.float64).clamp(-1, 1)
+        # U depends on the directions only through their cosine.
+        mu_q, mu_d = cos.new_zeros(1, d), cos.new_zeros(1, len(cos), d)
+        mu_q[0, 0] = 1.0
+        mu_d[0, :, 0], mu_d[0, :, 1] = cos, (1 - cos ** 2).sqrt()
+        U = score_variance(mu_q, k_q.view(1), mu_d, k_d.expand(1, len(cos)))[0]
+        r["uncertainty"]["U top, fixed kappa"] = U[0].item()
+        r["uncertainty"]["U mean, fixed kappa"] = U.mean().item()
 
 
 # ============================================================
@@ -131,7 +167,8 @@ def sure_half_ndcg(u, ndcg):
 def compare(rows, resamples=2000):
     """
     Statistics for every uncertainty. "vs baseline" is the AUROC minus that of
-    the better baseline, on the same resampled questions.
+    the best baseline, on the same resampled questions; "vs fixed kappa" is the
+    AUROC of U minus that of U with a constant kappa.
     """
     failed = torch.tensor([r["failed"] for r in rows])
     ndcg = torch.tensor([r["ndcg"] for r in rows], dtype=torch.float64)
@@ -142,7 +179,7 @@ def compare(rows, resamples=2000):
     }
     aurocs = {name: auroc(u, failed, counts) for name, u in values.items()}
     best = max(BASELINES, key=lambda name: aurocs[name][0].item())
-    return {
+    stats = {
         name: {
             "auroc": interval(aurocs[name]),
             "vs baseline": None if name in BASELINES else interval(aurocs[name] - aurocs[best]),
@@ -151,6 +188,10 @@ def compare(rows, resamples=2000):
         }
         for name, u in values.items()
     }
+    for name, fixed in FIXED_KAPPA.items():
+        if fixed in aurocs:
+            stats[name]["vs fixed kappa"] = interval(aurocs[name] - aurocs[fixed])
+    return stats
 
 
 # ============================================================
@@ -174,6 +215,9 @@ def report(title, rows, stats):
         label = name + (" *" if name in BASELINES else "")
         print(f"  {label:<20} {cell(s['auroc']):<24} {cell(s['vs baseline']):<24} "
               f"{cell(s['spearman']):<24} {s['sure half ndcg']:.3f}")
+    for name, s in stats.items():
+        if "vs fixed kappa" in s:
+            print(f"  learned kappa adds to {name}: AUROC {cell(s['vs fixed kappa'])}")
 
 
 def spread(values):
@@ -205,6 +249,7 @@ def main(argv=None):
                for q in tqdm(val, desc="vanilla", unit="question", leave=False)]
     model.load_state_dict(saved["model"])
     ours = [question_row(model, q) for q in tqdm(val, desc="trained", unit="question", leave=False)]
+    add_fixed_kappa(ours, model.encoder.config.hidden_size)
 
     results = {"vanilla": compare(vanilla), "trained": compare(ours)}
     report("vanilla BGE", vanilla, results["vanilla"])
@@ -214,8 +259,8 @@ def main(argv=None):
     counts = resample_counts(len(val))
     gain = interval(counts @ change / len(val))
     kappa_spread = {
-        "q": spread([-r["uncertainty"]["kappa_q"] for r in ours]),
-        "d": spread([r["kappa_d_top"] for r in ours]),
+        "q": spread([r["kappa_q"] for r in ours]),
+        "d": spread([r["top"]["kappa_d"][0] for r in ours]),
     }
     print(f"\nnDCG@10, our model minus vanilla: {gain[0]:+.3f} [{gain[1]:+.3f}, {gain[2]:+.3f}]")
     print(f"kappa spread between questions: queries {kappa_spread['q']:.1%}, "
